@@ -9,11 +9,13 @@
 #include "vr_pdb.hpp"
 
 #include <array>
+#include <chrono>
 #include <filesystem>
 #include <format>
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -194,6 +196,48 @@ static void bind_mgmt1_expanders(std::string_view tag)
     }
 }
 
+// BMC_HMC_MUX_SEL-O also routes the GPU boards' USB hub to the BMC's hub
+// port 3 (1-1.3). The kernel enumerates that port before platform-init runs,
+// at the mux's power-on level, so on a board with an HMC fitted it finds the
+// HMC's own USB device there. Switching the mux does not disconnect the port,
+// so the GPU hub only appears at the next port reset: about 3 minutes later
+// on VR-NVL72 L10, racing the vHMC start's MCTP interface discovery.
+static constexpr const char* gpu_usb_dev = "/sys/bus/usb/devices/1-1.3";
+static constexpr const char* gpu_usb_port_disable =
+    "/sys/bus/usb/devices/1-1:1.0/1-1-port3/disable";
+static constexpr std::string_view gpu_usb_hub_id = "0424:2422";
+// How long hub port 3 stays disabled before it is enabled again.
+static constexpr std::chrono::seconds gpu_usb_port_off_time{3};
+
+// Re-enumerate hub port 3 once when it does not hold the GPU hub.
+static void reenumerate_gpu_usb_if_needed(std::string_view tag)
+{
+    const auto vid =
+        detail::sysfs_read(std::format("{}/idVendor", gpu_usb_dev));
+    const auto pid =
+        detail::sysfs_read(std::format("{}/idProduct", gpu_usb_dev));
+    const std::string id =
+        (vid && pid) ? std::format("{}:{}", *vid, *pid) : std::string{"none"};
+    if (id == gpu_usb_hub_id)
+        return;
+
+    std::cerr << std::format("{}: vHMC: USB 1-1.3 is {}, not the GPU hub {}; "
+                             "re-enumerating hub port 3\n",
+                             tag, id, gpu_usb_hub_id);
+    for (const char* value : {"1", "0"})
+    {
+        if (const int err = detail::sysfs_write(gpu_usb_port_disable, value))
+        {
+            std::cerr << std::format("{}: vHMC: ERROR: writing {} to {}: {}\n",
+                                     tag, value, gpu_usb_port_disable,
+                                     std::system_category().message(err));
+            return;
+        }
+        if (*value == '1')
+            std::this_thread::sleep_for(gpu_usb_port_off_time);
+    }
+}
+
 static int init_vr_nvl_bmc_common(std::string_view tag, HmcMux mux)
 {
     std::cerr << std::format("{}: platform init start\n", tag);
@@ -256,7 +300,11 @@ static int init_vr_nvl_bmc_common(std::string_view tag, HmcMux mux)
     // Before READY=1, which Entity Manager and the vHMC start after; also
     // when a board wait failed, since the vHMC still starts.
     if (mux == HmcMux::ForceBypass)
+    {
         bind_mgmt1_expanders(tag);
+        // After the boards' standby power, so the GPU hub is powered.
+        reenumerate_gpu_usb_if_needed(tag);
+    }
     if (!boards_ready)
         return compute::init_failed(rtc);
 
