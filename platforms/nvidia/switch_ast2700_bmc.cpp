@@ -25,6 +25,7 @@
 #include <iostream>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -60,6 +61,9 @@ struct GpioPinConfig
     std::vector<SysfsGpioPin> pins;
 };
 
+static std::set<std::string> ast2700_wait_usb_gpiochips(
+    const nlohmann::json& doc);
+
 // The path is per-HID via the /etc -> /run/plat_active symlink tree.
 static std::optional<GpioPinConfig> load_gpio_pin_config(
     std::string_view path = "/etc/hw-management-bmc-gpio-pins.json")
@@ -89,10 +93,11 @@ static std::optional<GpioPinConfig> load_gpio_pin_config(
             return std::nullopt;
         }
 
+        const auto usb_skip = ast2700_wait_usb_gpiochips(doc);
         std::map<std::string, std::optional<int>> bases;
-        const auto base_for = [&bases](const std::string& chip) {
+        const auto base_for = [&bases, &usb_skip](const std::string& chip) {
             const auto [it, inserted] = bases.try_emplace(chip, std::nullopt);
-            if (inserted)
+            if (inserted && !usb_skip.contains(chip))
                 it->second = sysfs_gpiochip_base_for_chip_id(chip);
             return it->second;
         };
@@ -321,6 +326,182 @@ static ShellCapture ast2700_shell_capture(const std::string& cmd)
     while (!result.output.empty() && result.output.back() == '\n')
         result.output.pop_back();
     return result;
+}
+
+// ── USB gpiochips ─────────────────────────────────────────────────────────
+// A "usb:" chip (e.g. the VRU U213 LSTP bridge) appears only after USB
+// enumeration, and an LSTP config writer (lstp-*@<interface>.service, started
+// by udev on add/bind) rebinds the interface, which drops the gpiochip and
+// creates it again, possibly at another base. Lines exported or driven before
+// the writer finishes are lost.
+
+static constexpr std::chrono::seconds usb_gpiochip_wait_timeout{30};
+static constexpr std::chrono::seconds usb_lstp_config_wait_timeout{90};
+
+// True while an LSTP config writer for USB interface intf is queued or running.
+static bool ast2700_usb_lstp_config_busy(const std::string& intf)
+{
+    const auto jobs = ast2700_shell_capture(
+        std::format("systemctl list-jobs --no-legend 2>/dev/null | "
+                    "grep -q 'lstp-[^ ]*@{}\\.service'",
+                    intf));
+    if (jobs.status == 0)
+        return true;
+    const auto units = ast2700_shell_capture(
+        std::format("systemctl list-units --no-legend --state=activating "
+                    "'lstp-*@{}.service' 2>/dev/null",
+                    intf));
+    return !units.output.empty();
+}
+
+// The LSTP management channel name that chip must report once its config is
+// applied: the first "name:" in the "lstp_yaml" of its "usb_chips" entry.
+// Empty when the chip has no such entry.
+//   in:  {"chip": "usb:12063000.usb-1.5:1.0",
+//         "lstp_yaml": "/usr/share/lstp-config/u213.yaml"}
+//        with "name: u213-gpio  # comment" in that YAML
+//   out: "u213-gpio"
+//   in:  the same entry, YAML file absent
+//   out: "<missing /usr/share/lstp-config/u213.yaml>"
+static std::string ast2700_usb_expected_lstp_name(const nlohmann::json& doc,
+                                                  const std::string& chip)
+{
+    const auto entries = doc.find("usb_chips");
+    if (entries == doc.end() || !entries->is_array())
+        return {};
+    for (const auto& entry : *entries)
+    {
+        if (!entry.is_object() || entry.value("chip", std::string{}) != chip)
+            continue;
+        const auto yaml = entry.value("lstp_yaml", std::string{});
+        if (yaml.empty())
+            return {};
+        std::ifstream f{yaml};
+        if (!f)
+            return std::format("<missing {}>", yaml);
+        std::string line;
+        while (std::getline(f, line))
+        {
+            const auto key = line.find_first_not_of(" \t");
+            if (key == std::string::npos ||
+                std::string_view{line}.substr(key, 5) != "name:")
+                continue;
+            const auto start = line.find_first_not_of(" \t", key + 5);
+            if (start == std::string::npos)
+                return {};
+            const auto end = line.find_first_of(" \t#", start);
+            return line.substr(start, end == std::string::npos
+                                          ? std::string::npos
+                                          : end - start);
+        }
+        return {};
+    }
+    return {};
+}
+
+// Waits until every "usb:" chip in the GPIO pins config is enumerated and its
+// LSTP config writer is done. Returns the chips whose LSTP name does not match
+// their "usb_chips" entry: such a bridge still runs the config stored in it,
+// so its line map is unknown and its pins are left alone.
+static std::set<std::string> ast2700_wait_usb_gpiochips(
+    const nlohmann::json& doc)
+{
+    using namespace std::chrono_literals;
+
+    std::set<std::string> chips;
+    const auto collect = [&chips](const nlohmann::json& node) {
+        if (!node.is_array())
+            return;
+        for (const auto& entry : node)
+        {
+            if (!entry.is_object())
+                continue;
+            auto chip = entry.value("chip", std::string{});
+            if (chip.starts_with("usb:"))
+                chips.insert(std::move(chip));
+        }
+    };
+    if (const auto stby = doc.find("bmc_stby_ready"); stby != doc.end())
+        collect(nlohmann::json::array({*stby}));
+    for (const auto* key : {"pins", "usb_chips"})
+    {
+        if (const auto node = doc.find(key); node != doc.end())
+            collect(*node);
+    }
+
+    std::set<std::string> skip;
+    for (const auto& chip : chips)
+    {
+        const std::string_view usb_id = std::string_view{chip}.substr(4);
+        auto gpiochip = sysfs_gpiochip_by_usb(usb_id, true);
+        for (auto waited = 0s; !gpiochip && waited < usb_gpiochip_wait_timeout;
+             waited += 1s)
+        {
+            std::this_thread::sleep_for(1s);
+            gpiochip = sysfs_gpiochip_by_usb(usb_id, true);
+        }
+        if (!gpiochip)
+        {
+            std::cerr << std::format(
+                "switch-ast2700-bmc: USB gpiochip {} did not appear within "
+                "{}s\n",
+                usb_id, usb_gpiochip_wait_timeout.count());
+            continue;
+        }
+
+        // Let udev finish the interface's add/bind events, so that a config
+        // writer started from them is already queued when it is checked.
+        ast2700_shell_capture("udevadm settle --timeout=10 >/dev/null 2>&1");
+        std::error_code ec;
+        const auto intf =
+            std::filesystem::canonical(*gpiochip / "device", ec).filename();
+        for (auto waited = 0s; ast2700_usb_lstp_config_busy(intf.string());
+             waited += 1s)
+        {
+            if (waited >= usb_lstp_config_wait_timeout)
+            {
+                std::cerr << std::format(
+                    "switch-ast2700-bmc: LSTP config of {} still running "
+                    "after {}s\n",
+                    intf.string(), usb_lstp_config_wait_timeout.count());
+                break;
+            }
+            std::this_thread::sleep_for(1s);
+        }
+
+        gpiochip = sysfs_gpiochip_by_usb(usb_id, true);
+        if (!gpiochip)
+        {
+            std::cerr << std::format("switch-ast2700-bmc: USB gpiochip {} is "
+                                     "gone after LSTP config\n",
+                                     usb_id);
+            continue;
+        }
+
+        const auto device =
+            std::filesystem::canonical(*gpiochip / "device", ec);
+        if (const auto want = ast2700_usb_expected_lstp_name(doc, chip);
+            !want.empty())
+        {
+            std::string have;
+            if (std::ifstream f{device / "lstp" / "name"}; f)
+                std::getline(f, have);
+            if (have != want)
+            {
+                std::cerr << std::format(
+                    "switch-ast2700-bmc: USB gpiochip {} reports LSTP name "
+                    "'{}', expected '{}'; not touching its pins\n",
+                    usb_id, have.empty() ? "<none>" : have, want);
+                skip.insert(chip);
+                continue;
+            }
+        }
+        std::cerr << std::format(
+            "switch-ast2700-bmc: USB GPIO {}: {} base {}\n", usb_id,
+            gpiochip->filename().string(),
+            detail::gpiochip_attr_int(*gpiochip, "base").value_or(-1));
+    }
+    return skip;
 }
 
 // The value of key in /etc/platform_features.conf as an unsigned integer, or
