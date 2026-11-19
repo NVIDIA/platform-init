@@ -402,7 +402,9 @@ static std::string ast2700_usb_expected_lstp_name(const nlohmann::json& doc,
 // Waits until every "usb:" chip in the GPIO pins config is enumerated and its
 // LSTP config writer is done. Returns the chips whose LSTP name does not match
 // their "usb_chips" entry: such a bridge still runs the config stored in it,
-// so its line map is unknown and its pins are left alone.
+// so its line map is unknown and its pins are left alone. So are the chips
+// that did not appear or vanished while waiting, since they may come back
+// before their pins are looked up.
 static std::set<std::string> ast2700_wait_usb_gpiochips(
     const nlohmann::json& doc)
 {
@@ -446,6 +448,7 @@ static std::set<std::string> ast2700_wait_usb_gpiochips(
                 "switch-ast2700-bmc: USB gpiochip {} did not appear within "
                 "{}s\n",
                 usb_id, usb_gpiochip_wait_timeout.count());
+            skip.insert(chip);
             continue;
         }
 
@@ -475,6 +478,7 @@ static std::set<std::string> ast2700_wait_usb_gpiochips(
             std::cerr << std::format("switch-ast2700-bmc: USB gpiochip {} is "
                                      "gone after LSTP config\n",
                                      usb_id);
+            skip.insert(chip);
             continue;
         }
 
