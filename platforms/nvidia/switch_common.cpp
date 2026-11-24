@@ -394,6 +394,70 @@ std::optional<int> sysfs_gpiochip_base_by_i2c(std::string_view i2c_id)
     return std::nullopt;
 }
 
+std::optional<std::filesystem::path> sysfs_gpiochip_by_usb(
+    std::string_view usb_id, bool quiet)
+{
+    const auto dash = usb_id.find('-');
+    if (dash == 0 || dash == std::string_view::npos ||
+        dash + 1 == usb_id.size())
+    {
+        std::cerr << std::format("sysfs_gpiochip_by_usb: invalid usb id '{}'\n",
+                                 usb_id);
+        return std::nullopt;
+    }
+    const auto ctrl = usb_id.substr(0, dash);
+    const auto intf = usb_id.substr(dash + 1);
+
+    // gpiochipN/device resolves to the USB interface that registered the chip:
+    // .../<ctrl>/usb<bus>/<bus>-<port>/.../<bus>-<port path>:<cfg>.<intf>
+    const auto matches = [&](const std::filesystem::path& device) {
+        const std::vector<std::filesystem::path> parts{device.begin(),
+                                                       device.end()};
+        const auto name = device.filename().string();
+        const auto bus_end = name.find('-');
+        const auto is_digit = [](unsigned char c) {
+            return std::isdigit(c) != 0;
+        };
+        if (bus_end == 0 || bus_end == std::string::npos ||
+            !std::all_of(name.begin(), name.begin() + bus_end, is_digit) ||
+            std::string_view{name}.substr(bus_end + 1) != intf)
+            return false;
+        for (size_t i = 0; i + 3 < parts.size(); ++i)
+        {
+            if (parts[i] != ctrl)
+                continue;
+            const auto root = parts[i + 1].string();
+            if (root.size() > 3 && root.starts_with("usb") &&
+                std::all_of(root.begin() + 3, root.end(), is_digit))
+                return true;
+        }
+        return false;
+    };
+
+    for (const auto& chip : detail::gpiochip_dirs())
+    {
+        std::error_code ec;
+        const auto device = std::filesystem::canonical(chip / "device", ec);
+        if (!ec && matches(device))
+            return chip;
+    }
+    if (!quiet)
+    {
+        std::cerr << std::format(
+            "sysfs_gpiochip_by_usb: no gpiochip for USB interface {}\n",
+            usb_id);
+    }
+    return std::nullopt;
+}
+
+std::optional<int> sysfs_gpiochip_base_by_usb(std::string_view usb_id)
+{
+    const auto chip = sysfs_gpiochip_by_usb(usb_id);
+    if (!chip)
+        return std::nullopt;
+    return detail::gpiochip_attr_int(*chip, "base");
+}
+
 std::optional<int> sysfs_gpiochip_base_for_chip_id(std::string_view chip)
 {
     if (chip == "aspeed")
@@ -402,6 +466,8 @@ std::optional<int> sysfs_gpiochip_base_for_chip_id(std::string_view chip)
         return sysfs_gpiochip_base_by_ngpio(24);
     if (chip.starts_with("i2c:"))
         return sysfs_gpiochip_base_by_i2c(chip.substr(4));
+    if (chip.starts_with("usb:"))
+        return sysfs_gpiochip_base_by_usb(chip.substr(4));
     std::cerr << std::format(
         "sysfs_gpiochip_base_for_chip_id: unknown chip id '{}'\n", chip);
     return std::nullopt;

@@ -102,6 +102,16 @@ std::optional<int> sysfs_gpiochip_base_aspeed();
 // Disambiguates identical expanders on different buses, e.g. "5-0020".
 std::optional<int> sysfs_gpiochip_base_by_i2c(std::string_view i2c_id);
 
+// A gpiochip registered by a USB interface, named
+// "<controller>-<port path>:<config>.<interface>", e.g. "12063000.usb-1.5:1.0"
+// for hub port 5 behind root port 1 of the controller at 12063000. The usbN
+// bus number changes between boots, so the controller MMIO node and the port
+// path are matched instead.
+std::optional<std::filesystem::path> sysfs_gpiochip_by_usb(
+    std::string_view usb_id, bool quiet = false);
+
+std::optional<int> sysfs_gpiochip_base_by_usb(std::string_view usb_id);
+
 std::optional<int> sysfs_gpiochip_base_for_chip_id(std::string_view chip);
 
 bool wait_sysfs_value(
