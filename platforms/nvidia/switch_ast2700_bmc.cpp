@@ -404,7 +404,7 @@ static std::string ast2700_usb_expected_lstp_name(const nlohmann::json& doc,
 // their "usb_chips" entry: such a bridge still runs the config stored in it,
 // so its line map is unknown and its pins are left alone. So are the chips
 // that did not appear or vanished while waiting, since they may come back
-// before their pins are looked up.
+// before their pins are looked up, and the chips whose writer did not finish.
 static std::set<std::string> ast2700_wait_usb_gpiochips(
     const nlohmann::json& doc)
 {
@@ -458,18 +458,27 @@ static std::set<std::string> ast2700_wait_usb_gpiochips(
         std::error_code ec;
         const auto intf =
             std::filesystem::canonical(*gpiochip / "device", ec).filename();
+        // A writer still running may rebind the interface after the pins are
+        // set, which drops them, so leave the chip alone.
+        bool writer_done = true;
         for (auto waited = 0s; ast2700_usb_lstp_config_busy(intf.string());
              waited += 1s)
         {
             if (waited >= usb_lstp_config_wait_timeout)
             {
-                std::cerr << std::format(
-                    "switch-ast2700-bmc: LSTP config of {} still running "
-                    "after {}s\n",
-                    intf.string(), usb_lstp_config_wait_timeout.count());
+                writer_done = false;
                 break;
             }
             std::this_thread::sleep_for(1s);
+        }
+        if (!writer_done)
+        {
+            std::cerr << std::format(
+                "switch-ast2700-bmc: LSTP config of {} still running after "
+                "{}s; not touching its pins\n",
+                intf.string(), usb_lstp_config_wait_timeout.count());
+            skip.insert(chip);
+            continue;
         }
 
         gpiochip = sysfs_gpiochip_by_usb(usb_id, true);
