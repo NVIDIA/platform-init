@@ -404,7 +404,7 @@ static std::string ast2700_usb_expected_lstp_name(const nlohmann::json& doc,
 // their "usb_chips" entry: such a bridge still runs the config stored in it,
 // so its line map is unknown and its pins are left alone. So are the chips
 // that did not appear or vanished while waiting, since they may come back
-// before their pins are looked up.
+// before their pins are looked up, and the chips whose writer did not finish.
 static std::set<std::string> ast2700_wait_usb_gpiochips(
     const nlohmann::json& doc)
 {
@@ -435,14 +435,29 @@ static std::set<std::string> ast2700_wait_usb_gpiochips(
     for (const auto& chip : chips)
     {
         const std::string_view usb_id = std::string_view{chip}.substr(4);
-        auto gpiochip = sysfs_gpiochip_by_usb(usb_id, true);
-        for (auto waited = 0s; !gpiochip && waited < usb_gpiochip_wait_timeout;
+
+        // The USB interface keeps its name across the writer's unbind and
+        // bind, while the gpiochip goes away and comes back, so take the name
+        // while the chip is there: once udev settles it may be gone.
+        std::optional<std::filesystem::path> gpiochip;
+        std::filesystem::path intf;
+        const auto find_chip = [&] {
+            gpiochip = sysfs_gpiochip_by_usb(usb_id, true);
+            if (!gpiochip)
+                return false;
+            std::error_code ec;
+            intf =
+                std::filesystem::canonical(*gpiochip / "device", ec).filename();
+            return !ec;
+        };
+        bool found = find_chip();
+        for (auto waited = 0s; !found && waited < usb_gpiochip_wait_timeout;
              waited += 1s)
         {
             std::this_thread::sleep_for(1s);
-            gpiochip = sysfs_gpiochip_by_usb(usb_id, true);
+            found = find_chip();
         }
-        if (!gpiochip)
+        if (!found)
         {
             std::cerr << std::format(
                 "switch-ast2700-bmc: USB gpiochip {} did not appear within "
@@ -455,21 +470,27 @@ static std::set<std::string> ast2700_wait_usb_gpiochips(
         // Let udev finish the interface's add/bind events, so that a config
         // writer started from them is already queued when it is checked.
         ast2700_shell_capture("udevadm settle --timeout=10 >/dev/null 2>&1");
-        std::error_code ec;
-        const auto intf =
-            std::filesystem::canonical(*gpiochip / "device", ec).filename();
+        // A writer still running may rebind the interface after the pins are
+        // set, which drops them, so leave the chip alone.
+        bool writer_done = true;
         for (auto waited = 0s; ast2700_usb_lstp_config_busy(intf.string());
              waited += 1s)
         {
             if (waited >= usb_lstp_config_wait_timeout)
             {
-                std::cerr << std::format(
-                    "switch-ast2700-bmc: LSTP config of {} still running "
-                    "after {}s\n",
-                    intf.string(), usb_lstp_config_wait_timeout.count());
+                writer_done = false;
                 break;
             }
             std::this_thread::sleep_for(1s);
+        }
+        if (!writer_done)
+        {
+            std::cerr << std::format(
+                "switch-ast2700-bmc: LSTP config of {} still running after "
+                "{}s; not touching its pins\n",
+                intf.string(), usb_lstp_config_wait_timeout.count());
+            skip.insert(chip);
+            continue;
         }
 
         gpiochip = sysfs_gpiochip_by_usb(usb_id, true);
@@ -482,6 +503,7 @@ static std::set<std::string> ast2700_wait_usb_gpiochips(
             continue;
         }
 
+        std::error_code ec;
         const auto device =
             std::filesystem::canonical(*gpiochip / "device", ec);
         if (const auto want = ast2700_usb_expected_lstp_name(doc, chip);
