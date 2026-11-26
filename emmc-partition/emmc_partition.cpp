@@ -14,6 +14,7 @@
 // Event log entries raised before the logging service is up are queued in
 // /run/nvidia-emmc-early-logs; "--flush-early-logs" replays them.
 
+#include "early_log_queue.hpp"
 #include "emmc_layout.hpp"
 
 #include <fcntl.h>
@@ -408,68 +409,18 @@ void dbus_log(const std::string& level, const std::string& message)
     }
 }
 
-// A queued record: the level, a tab, the message on one line.
-std::pair<std::string, std::string> parse_record(std::string_view line)
+// Replays queued records through Logging. A record that Logging rejects, and
+// every record after it, goes back into the queue; see
+// emmc::early_log::replayRecords.
+emmc::early_log::ReplayResult replay_queued_records(const std::string& text)
 {
-    auto trim = [](std::string_view s) {
-        while (!s.empty() && s.front() == '\t')
-        {
-            s.remove_prefix(1);
-        }
-        while (!s.empty() && s.back() == '\t')
-        {
-            s.remove_suffix(1);
-        }
-        return s;
-    };
-    line = trim(line);
-    auto tab = line.find('\t');
-    if (tab == std::string_view::npos)
-    {
-        return {std::string(line), {}};
-    }
-    return {std::string(line.substr(0, tab)),
-            std::string(trim(line.substr(tab + 1)))};
-}
-
-// Replays queued records in order. If Logging rejects a record (or does not
-// answer in time), that record and every record after it are appended back
-// to the queue so a later flush retries them; records already accepted are
-// not replayed again. Returns true when every record was accepted.
-bool replay_queued_records(const std::string& text)
-{
-    std::string kept;
-    bool rejected = false;
-    for (const auto& line : split_lines(text))
-    {
-        auto [level, message] = parse_record(line);
-        if (level.empty())
-        {
-            continue;
-        }
-        say(std::format("replaying mtype={} message={}", level, message));
-        if (rejected || !create_log(level, message))
-        {
-            rejected = true;
-            kept += std::format("{}\t{}\n", level, message);
-        }
-    }
-    if (!kept.empty())
-    {
-        int fd = open(early_log_queue, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC,
-                      0644);
-        if (fd < 0 || write(fd, kept.data(), kept.size()) < 0)
-        {
-            std::cerr << std::format("{}: could not requeue {} record(s)\n",
-                                     early_log_queue,
-                                     std::ranges::count(kept, '\n'));
-        }
-        if (fd >= 0)
-        {
-            close(fd);
-        }
-    }
-    return !rejected;
+    return emmc::early_log::replayRecords(
+        text,
+        [](const std::string& level, const std::string& message) {
+            say(std::format("replaying mtype={} message={}", level, message));
+            return create_log(level, message);
+        },
+        early_log_queue);
 }
 
 void flush_early_log_buffer()
@@ -487,8 +438,13 @@ void flush_early_log_buffer()
     {
         return;
     }
-    replay_queued_records(read_file(flushing));
-    std::filesystem::remove(flushing, ec);
+    // When the requeue itself failed, keep the flushing file so no record is
+    // lost; the unit's failure is reported by the flush command.
+    if (replay_queued_records(read_file(flushing)) !=
+        emmc::early_log::ReplayResult::RequeueFailed)
+    {
+        std::filesystem::remove(flushing, ec);
+    }
 }
 
 void early_log(const std::string& level, const std::string& message)
@@ -1259,17 +1215,27 @@ int flush_early_logs()
     auto text = read_file(flushing);
     say(std::format("{}: flushing {} queued records", tag,
                     std::ranges::count(text, '\n')));
-    bool all_logged = replay_queued_records(text);
-    std::filesystem::remove(flushing, ec);
-    if (!all_logged)
+    auto result = replay_queued_records(text);
+    switch (result)
     {
-        say(std::format("{}: Logging rejected a record; unlogged records "
-                        "kept in the queue for the next flush",
-                        tag));
-        return 0;
+        case emmc::early_log::ReplayResult::Logged:
+            std::filesystem::remove(flushing, ec);
+            say(std::format("{}: completed", tag));
+            return 0;
+        case emmc::early_log::ReplayResult::Requeued:
+            // The unlogged records are back in the queue. Exit non-zero so
+            // the unit's Restart= retries them.
+            std::filesystem::remove(flushing, ec);
+            say(std::format("{}: Logging rejected a record; unlogged records "
+                            "kept in the queue for a retry",
+                            tag));
+            return 1;
+        case emmc::early_log::ReplayResult::RequeueFailed:
+            say(std::format("{}: could not requeue unlogged records; kept {}",
+                            tag, flushing));
+            return 1;
     }
-    say(std::format("{}: completed", tag));
-    return 0;
+    return 1;
 }
 
 } // namespace
