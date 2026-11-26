@@ -322,6 +322,9 @@ void mount_auto(const std::string& dev, const std::string& mount_point)
 
 bool logging_up = false;
 
+// Upper bound for one systemd D-Bus probe of the Logging unit state.
+constexpr uint64_t kLoggingProbeTimeoutUs = 1'000'000;
+
 // As `systemctl is-active xyz.openbmc_project.Logging`, sticky once true.
 bool logging_is_up()
 {
@@ -337,13 +340,16 @@ bool logging_is_up()
             "org.freedesktop.systemd1.Manager", "GetUnit");
         m.append("xyz.openbmc_project.Logging.service");
         sdbusplus::object_path unit;
-        bus.call(m).read(unit);
+        // Bounded: during early boot systemd can be slow to answer, and a
+        // stalled check here delays every early log. On timeout the record
+        // is queued and replayed by the flush unit.
+        bus.call(m, kLoggingProbeTimeoutUs).read(unit);
         auto g =
             bus.new_method_call("org.freedesktop.systemd1", unit.str.c_str(),
                                 "org.freedesktop.DBus.Properties", "Get");
         g.append("org.freedesktop.systemd1.Unit", "ActiveState");
         std::variant<std::string> state;
-        bus.call(g).read(state);
+        bus.call(g, kLoggingProbeTimeoutUs).read(state);
         const auto& s = std::get<std::string>(state);
         logging_up = s == "active" || s == "reloading" || s == "refreshing";
     }
@@ -371,7 +377,8 @@ bool logging_has_owner()
     }
 }
 
-void create_log(const std::string& level, const std::string& message)
+// Returns false when Logging rejected or did not answer the Create call.
+bool create_log(const std::string& level, const std::string& message)
 {
     try
     {
@@ -382,11 +389,13 @@ void create_log(const std::string& level, const std::string& message)
         m.append(message, "xyz.openbmc_project.Logging.Entry.Level." + level,
                  std::map<std::string, std::string>{});
         bus.call(m);
+        return true;
     }
     catch (const std::exception& e)
     {
         std::cerr << std::format("Failed to create log {}: {}\n", message,
                                  e.what());
+        return false;
     }
 }
 
@@ -423,6 +432,46 @@ std::pair<std::string, std::string> parse_record(std::string_view line)
             std::string(trim(line.substr(tab + 1)))};
 }
 
+// Replays queued records in order. If Logging rejects a record (or does not
+// answer in time), that record and every record after it are appended back
+// to the queue so a later flush retries them; records already accepted are
+// not replayed again. Returns true when every record was accepted.
+bool replay_queued_records(const std::string& text)
+{
+    std::string kept;
+    bool rejected = false;
+    for (const auto& line : split_lines(text))
+    {
+        auto [level, message] = parse_record(line);
+        if (level.empty())
+        {
+            continue;
+        }
+        say(std::format("replaying mtype={} message={}", level, message));
+        if (rejected || !create_log(level, message))
+        {
+            rejected = true;
+            kept += std::format("{}\t{}\n", level, message);
+        }
+    }
+    if (!kept.empty())
+    {
+        int fd = open(early_log_queue, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC,
+                      0644);
+        if (fd < 0 || write(fd, kept.data(), kept.size()) < 0)
+        {
+            std::cerr << std::format("{}: could not requeue {} record(s)\n",
+                                     early_log_queue,
+                                     std::ranges::count(kept, '\n'));
+        }
+        if (fd >= 0)
+        {
+            close(fd);
+        }
+    }
+    return !rejected;
+}
+
 void flush_early_log_buffer()
 {
     std::error_code ec;
@@ -438,14 +487,7 @@ void flush_early_log_buffer()
     {
         return;
     }
-    for (const auto& line : split_lines(read_file(flushing)))
-    {
-        auto [level, message] = parse_record(line);
-        if (!level.empty())
-        {
-            dbus_log(level, message);
-        }
-    }
+    replay_queued_records(read_file(flushing));
     std::filesystem::remove(flushing, ec);
 }
 
@@ -864,7 +906,8 @@ int mount_partitions(const std::string& dev, std::span<const Partition> layout)
         return 0;
     });
 
-    std::this_thread::sleep_for(2s);
+    // for_each_parallel has joined every mount above, so the mount table is
+    // already settled; no extra settle delay is needed.
     auto with_mount_point = mounted(layout);
     std::vector<Partition> all(with_mount_point.begin(),
                                with_mount_point.end());
@@ -1216,19 +1259,15 @@ int flush_early_logs()
     auto text = read_file(flushing);
     say(std::format("{}: flushing {} queued records", tag,
                     std::ranges::count(text, '\n')));
-    for (const auto& line : split_lines(text))
-    {
-        auto [level, message] = parse_record(line);
-        if (level.empty())
-        {
-            continue;
-        }
-        say(std::format("{}: replaying mtype={} message={}", tag, level,
-                        message));
-        create_log(level, message);
-    }
-    say(std::format("{}: removing queue file", tag));
+    bool all_logged = replay_queued_records(text);
     std::filesystem::remove(flushing, ec);
+    if (!all_logged)
+    {
+        say(std::format("{}: Logging rejected a record; unlogged records "
+                        "kept in the queue for the next flush",
+                        tag));
+        return 0;
+    }
     say(std::format("{}: completed", tag));
     return 0;
 }
