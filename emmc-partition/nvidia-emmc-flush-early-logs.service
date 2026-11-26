@@ -5,10 +5,14 @@ After=xyz.openbmc_project.Logging.service
 Wants=xyz.openbmc_project.Logging.service
 ConditionPathExists=/run/nvidia-emmc-early-logs
 
+# The flush only replays records queued before Logging was up, and it puts
+# back anything Logging rejects. Nothing needs its result before multi-user,
+# so it runs as a non-blocking service: Type=simple reports started as soon
+# as the process is forked, and the 10 s wait for Logging moves inside the
+# command.
 [Service]
-Type=oneshot
-ExecStartPre=/bin/sleep 10
-ExecStart=/usr/libexec/nvidia-emmc-partition --flush-early-logs
+Type=simple
+ExecStart=/bin/sh -c 'sleep 10; exec /usr/libexec/nvidia-emmc-partition --flush-early-logs'
 StandardOutput=journal
 StandardError=journal
 
