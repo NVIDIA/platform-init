@@ -152,4 +152,12 @@ int init_failed(const Rtc& rtc);
 // did after bmc-boot-complete.
 int bmc_ready(std::string_view tag, const Rtc& rtc = {});
 
+// Installs SIGTERM and SIGINT handlers that write "0" to the brightness file
+// of a gpio-leds node (<led_path>) and _exit(0), so the signal systemd sends
+// at shutdown lowers an output (BMC_READY-O) and the stop counts as clean.
+// Call it after the output is raised, before parking in bmc_ready(). The file
+// is opened here, so the handler only does write() and _exit(); a node that
+// cannot be opened is logged once and the signals keep their default action.
+void lower_bmc_ready_on_term(const char* led_path);
+
 } // namespace nvidia::compute
