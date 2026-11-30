@@ -5,13 +5,14 @@
 emmc_layout_file = get_option('prefix') / get_option('datadir') / 'emmc' / 'emmc-layout.conf'
 
 emmc_layout_lib = static_library('emmc-layout', 'emmc_layout.cpp')
+emmc_early_log_lib = static_library('emmc-early-log', 'early_log_queue.cpp')
 
 if platform_name in emmc_partition_platforms
     executable(
         'nvidia-emmc-partition',
         'emmc_partition.cpp',
         cpp_args: ['-DEMMC_LAYOUT_FILE="' + emmc_layout_file + '"'],
-        link_with: emmc_layout_lib,
+        link_with: [emmc_layout_lib, emmc_early_log_lib],
         dependencies: [sdbusplus, libsystemd_dep, dependency('libubootenv')],
         install: true,
         install_dir: get_option('libexecdir'),
@@ -37,6 +38,15 @@ if get_option('tests').allowed()
                 'test-emmc-layout',
                 'test/test-emmc-layout.cpp',
                 link_with: emmc_layout_lib,
+                dependencies: gtest_dep,
+            ),
+        )
+        test(
+            'test-emmc-early-log',
+            executable(
+                'test-emmc-early-log',
+                'test/test-emmc-early-log.cpp',
+                link_with: emmc_early_log_lib,
                 dependencies: gtest_dep,
             ),
         )
