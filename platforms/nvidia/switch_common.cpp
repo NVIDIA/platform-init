@@ -6,6 +6,8 @@
 #include <nlohmann/json.hpp>
 
 #include <cctype>
+#include <map>
+#include <set>
 
 namespace nvidia
 {
@@ -208,8 +210,65 @@ void hw_mgmt_wait_system_tree(std::string_view log_prefix,
     }
 }
 
+// A gpiochip that names its lines (e.g. an LSTP GPIO channel) has them
+// exported as /sys/class/gpio/<line name>, not gpio<N>. sysfs_gpio_apply()
+// keeps the directories of such lines here for sysfs_gpio_value_path().
+static std::map<int, std::string> sysfs_gpio_named_dirs;
+
+static std::set<std::string> sysfs_gpio_entries()
+{
+    std::set<std::string> names;
+    std::error_code ec;
+    for (const auto& e :
+         std::filesystem::directory_iterator{"/sys/class/gpio", ec})
+        names.insert(e.path().filename().string());
+    return names;
+}
+
+// The line directory that export added to /sys/class/gpio.
+static std::optional<std::string> sysfs_gpio_new_dir(
+    const std::set<std::string>& before)
+{
+    for (const auto& name : sysfs_gpio_entries())
+    {
+        if (!before.contains(name) && !name.starts_with("gpiochip"))
+            return std::format("/sys/class/gpio/{}", name);
+    }
+    return std::nullopt;
+}
+
+// The line directory that the pin's hw-management link from an earlier run
+// points at.
+static std::optional<std::string> sysfs_gpio_linked_dir(const SysfsGpioPin& pin)
+{
+    if (pin.symlink.empty())
+        return std::nullopt;
+    std::error_code ec;
+    const auto value = std::filesystem::canonical(
+        std::filesystem::path{hw_mgmt_system_path} / pin.symlink, ec);
+    if (ec || value.filename() != "value")
+        return std::nullopt;
+    return value.parent_path().string();
+}
+
+// The line directory of a line that an earlier run exported but did not link:
+// export it again and take the directory that export adds.
+static std::optional<std::string> sysfs_gpio_reexported_dir(int number)
+{
+    const auto n = std::to_string(number);
+    if (detail::sysfs_write("/sys/class/gpio/unexport", n) != 0)
+        return std::nullopt;
+    const auto before = sysfs_gpio_entries();
+    if (detail::sysfs_write("/sys/class/gpio/export", n) != 0)
+        return std::nullopt;
+    return sysfs_gpio_new_dir(before);
+}
+
 std::string sysfs_gpio_value_path(int number)
 {
+    if (const auto it = sysfs_gpio_named_dirs.find(number);
+        it != sysfs_gpio_named_dirs.end())
+        return it->second + "/value";
     return std::format("/sys/class/gpio/gpio{}/value", number);
 }
 
@@ -217,9 +276,10 @@ void sysfs_gpio_apply(std::span<const SysfsGpioPin> pins)
 {
     for (const auto& pin : pins)
     {
-        const auto dir = std::format("/sys/class/gpio/gpio{}", pin.number);
+        auto dir = std::format("/sys/class/gpio/gpio{}", pin.number);
         if (!std::filesystem::exists(dir))
         {
+            const auto before = sysfs_gpio_entries();
             const int err = detail::sysfs_write("/sys/class/gpio/export",
                                                 std::to_string(pin.number));
             if (err == EBUSY)
@@ -233,6 +293,22 @@ void sysfs_gpio_apply(std::span<const SysfsGpioPin> pins)
                     "sysfs_gpio_apply: export gpio{}: {}\n", pin.number,
                     std::strerror(err));
                 continue;
+            }
+            if (!std::filesystem::exists(dir))
+            {
+                auto named = err == EBUSY ? sysfs_gpio_linked_dir(pin)
+                                          : sysfs_gpio_new_dir(before);
+                if (!named && err == EBUSY)
+                    named = sysfs_gpio_reexported_dir(pin.number);
+                if (!named)
+                {
+                    std::cerr << std::format(
+                        "sysfs_gpio_apply: no sysfs directory for gpio{}\n",
+                        pin.number);
+                    continue;
+                }
+                dir = *named;
+                sysfs_gpio_named_dirs[pin.number] = dir;
             }
         }
 

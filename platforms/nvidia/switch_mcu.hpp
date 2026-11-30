@@ -33,9 +33,6 @@ namespace detail
 
 McuConfig parse_mcu_config(std::string_view text);
 
-// "/sys/class/gpio/gpio<N>/value" -> N, as the script's ${t##*/gpio}.
-std::optional<int> gpio_number_from_path(std::string_view path);
-
 // A trailing "_L" means ready is asserted low.
 char mcu_ready_level(std::string_view ready_name);
 

@@ -47,18 +47,6 @@ McuConfig parse_mcu_config(std::string_view text)
     return config;
 }
 
-std::optional<int> gpio_number_from_path(std::string_view path)
-{
-    if (path.ends_with("/value"))
-        path.remove_suffix(6);
-    if (const auto pos = path.rfind("/gpio"); pos != std::string_view::npos)
-        path.remove_prefix(pos + 5);
-    if (path.empty() || path.size() > 9 ||
-        path.find_first_not_of("0123456789") != std::string_view::npos)
-        return std::nullopt;
-    return std::stoi(std::string{path});
-}
-
 char mcu_ready_level(std::string_view ready_name)
 {
     return ready_name.ends_with("_L") ? '0' : '1';
@@ -66,68 +54,62 @@ char mcu_ready_level(std::string_view ready_name)
 
 } // namespace detail
 
-// readlink -f: every component but the last must exist.
-static std::optional<int> mcu_gpio_number(std::string_view gpio_dir,
-                                          std::string_view name)
+// The hw-management link of a line points at its sysfs value file, gpio<N>
+// or <line name> for a gpiochip that names its lines, so drive it through
+// the link.
+static std::optional<std::string> mcu_gpio_path(std::string_view gpio_dir,
+                                                std::string_view name)
 {
-    if (name.empty())
+    if (name.empty() || name.find('/') != std::string_view::npos)
         return std::nullopt;
+    const auto path = fs::path{gpio_dir} / name;
     std::error_code ec;
-    fs::path p = fs::path{gpio_dir} / name;
-    if (fs::is_symlink(p, ec))
-    {
-        const auto target = fs::read_symlink(p, ec);
-        p = target.is_absolute() ? target : p.parent_path() / target;
-    }
-    auto resolved = fs::canonical(p, ec);
-    if (ec)
-    {
-        resolved = fs::canonical(p.parent_path(), ec) / p.filename();
-        if (ec)
-            return std::nullopt;
-    }
-    return detail::gpio_number_from_path(resolved.string());
+    const auto value = fs::canonical(path, ec);
+    if (ec || value.filename() != "value" ||
+        !value.string().starts_with("/sys/"))
+        return std::nullopt;
+    return path.string();
 }
 
-static std::optional<std::string> mcu_gpio_get(int num)
+static std::optional<std::string> mcu_gpio_get(const std::string& path)
 {
-    return detail::sysfs_read(sysfs_gpio_value_path(num));
+    return detail::sysfs_read(path);
 }
 
-static bool mcu_gpio_set(int num, std::string_view value)
+static bool mcu_gpio_set(const std::string& path, std::string_view value)
 {
-    const auto path = sysfs_gpio_value_path(num);
     if (detail::sysfs_write(path, std::format("{}\n", value)) != 0)
     {
         std::cerr << std::format("switch_gpio_set: [warning] Failed to set "
                                  "GPIO {} value to {}\n",
-                                 num, value);
+                                 path, value);
         return false;
     }
     return true;
 }
 
-static void mcu_pulse(int num, bool high_low)
+static void mcu_pulse(const std::string& path, bool high_low)
 {
     std::string asserted = "1";
     std::string released = "0";
     if (!high_low)
     {
-        const auto idle = mcu_gpio_get(num);
+        const auto idle = mcu_gpio_get(path);
         if (!idle)
             return;
         asserted = *idle == "1" ? "0" : "1";
         released = *idle;
     }
-    if (!mcu_gpio_set(num, asserted))
+    if (!mcu_gpio_set(path, asserted))
         return;
     std::this_thread::sleep_for(std::chrono::seconds{1});
-    mcu_gpio_set(num, released);
+    mcu_gpio_set(path, released);
 }
 
-static void mcu_wait_ready(const McuLines& mcu, std::optional<int> num)
+static void mcu_wait_ready(const McuLines& mcu,
+                           const std::optional<std::string>& path)
 {
-    if (!num)
+    if (!path)
     {
         std::cerr << std::format(
             "MCU {}: ready gpio not set up; skipping ready wait\n", mcu.name);
@@ -136,16 +118,16 @@ static void mcu_wait_ready(const McuLines& mcu, std::optional<int> num)
     const std::string level(1, detail::mcu_ready_level(mcu.ready));
     for (int waited = 0; waited < 10; ++waited)
     {
-        if (mcu_gpio_get(*num).value_or("") == level)
+        if (mcu_gpio_get(*path).value_or("") == level)
         {
-            std::cerr << std::format("MCU {}: ready (gpio {}) after {}s\n",
-                                     mcu.name, *num, waited);
+            std::cerr << std::format("MCU {}: ready ({}) after {}s\n", mcu.name,
+                                     mcu.ready, waited);
             return;
         }
         std::this_thread::sleep_for(std::chrono::seconds{1});
     }
-    std::cerr << std::format("MCU {}: NOT ready (gpio {}) after 10s\n",
-                             mcu.name, *num);
+    std::cerr << std::format("MCU {}: NOT ready ({}) after 10s\n", mcu.name,
+                             mcu.ready);
 }
 
 void hw_mgmt_mcu_reset(std::string_view config, std::string_view gpio_dir)
@@ -161,19 +143,19 @@ void hw_mgmt_mcu_reset(std::string_view config, std::string_view gpio_dir)
     // Two passes, as the script: every reset first, then every ready wait.
     for (const auto& mcu : cfg.mcus)
     {
-        const auto num = mcu_gpio_number(gpio_dir, mcu.reset);
-        if (!num)
+        const auto path = mcu_gpio_path(gpio_dir, mcu.reset);
+        if (!path)
         {
             std::cerr << std::format(
                 "MCU {}: reset gpio not set up; skipping reset\n", mcu.name);
             continue;
         }
-        std::cerr << std::format("MCU {}: pulsing reset (gpio {}) for 1s\n",
-                                 mcu.name, *num);
-        mcu_pulse(*num, cfg.pulse_high_low);
+        std::cerr << std::format("MCU {}: pulsing reset ({}) for 1s\n",
+                                 mcu.name, mcu.reset);
+        mcu_pulse(*path, cfg.pulse_high_low);
     }
     for (const auto& mcu : cfg.mcus)
-        mcu_wait_ready(mcu, mcu_gpio_number(gpio_dir, mcu.ready));
+        mcu_wait_ready(mcu, mcu_gpio_path(gpio_dir, mcu.ready));
 }
 
 } // namespace nvidia
