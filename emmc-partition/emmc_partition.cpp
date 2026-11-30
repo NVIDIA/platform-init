@@ -18,8 +18,10 @@
 
 #include <fcntl.h>
 #include <libuboot.h>
+#include <linux/fs.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -568,6 +570,14 @@ auto mounted(std::span<const Partition> layout)
 void format_partition(const std::string& dev, int number)
 {
     auto partition = partition_path(dev, number);
+    if (!is_block(partition))
+    {
+        auto missing = std::format(
+            "Cannot format {}: partition node not present", partition);
+        say(missing);
+        early_log("Error", missing);
+        return;
+    }
     auto msg = "Formatting " + partition;
     say(msg);
     early_log("Debug", msg);
@@ -607,6 +617,65 @@ bool layout_matches(const std::string& dev, std::span<const Partition> layout)
         }
     }
     return matches;
+}
+
+// The kernel's partitions of dev, as sysfs lists them
+// (/sys/block/<dev>/<dev>pN).
+bool has_partitions(const std::string& dev)
+{
+    std::error_code ec;
+    const auto prefix = dev + "p";
+    std::filesystem::directory_iterator it(std::format("/sys/block/{}", dev),
+                                           ec);
+    for (const std::filesystem::directory_iterator end; !ec && it != end;
+         it.increment(ec))
+    {
+        if (it->path().filename().string().starts_with(prefix))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Asks the kernel to re-read dev's partition table, as blockdev --rereadpt.
+void reread_partition_table(const std::string& dev)
+{
+    int fd = open(("/dev/" + dev).c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+    {
+        std::cerr << std::format("open /dev/{}: {}\n", dev, strerror(errno));
+        return;
+    }
+    if (ioctl(fd, BLKRRPART) < 0)
+    {
+        std::cerr << std::format("BLKRRPART /dev/{}: {}\n", dev,
+                                 strerror(errno));
+    }
+    close(fd);
+}
+
+// After a secure erase the partition table is gone, but the kernel can keep
+// exposing the old /dev/<dev>pN nodes for a while. check_partition() run in
+// that window sees stale nodes, skips partitioning and formatting, and the
+// nodes then vanish under mount and mke2fs. Re-read the table and wait until
+// the old partitions are gone. The time it took is logged.
+void drop_stale_partitions(const std::string& dev, std::chrono::seconds timeout)
+{
+    using clock = std::chrono::steady_clock;
+    auto start = clock::now();
+    reread_partition_table(dev);
+    while (has_partitions(dev) && clock::now() - start < timeout)
+    {
+        std::this_thread::sleep_for(100ms);
+    }
+    bool gone = !has_partitions(dev);
+    run({"udevadm", "settle", "--timeout=10"});
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                  clock::now() - start)
+                  .count();
+    early_log("Debug", std::format("Partitions of {} {} after {} ms", dev,
+                                   gone ? "gone" : "still present", ms));
 }
 
 bool secure_erase(const std::string& dev, uint64_t from, int64_t to, int retry)
@@ -1077,6 +1146,7 @@ int partition(const std::string& dev, const emmc::Layout& layout)
                          3))
         {
             fw_unsetenv("emmc_secure_erase");
+            drop_stale_partitions(dev, 10s);
         }
     }
 
