@@ -203,12 +203,17 @@ bool wait_standby_power_good(
     }
 
     const std::string name = line != nullptr ? std::string{line} : state_file;
+    // The monitor is checked once, not on every poll: each unit_active() is
+    // two D-Bus round-trips to PID1, and the standby-power monitor units are
+    // not installed on AST2700 (GetUnit fails), so the answer does not change
+    // during the wait. Same as the shell fix in 5cac1549f49.
+    const bool monitor_active =
+        line != nullptr && bus && unit_active(*bus, monitor);
     // Counted polls, as the scripts' loops: slow reads stretch the wait
     // instead of cutting it short.
     for (auto polls = timeout / poll_interval; polls > 0; --polls)
     {
-        const bool from_file = line == nullptr ||
-                               (bus && unit_active(*bus, monitor));
+        const bool from_file = line == nullptr || monitor_active;
         if (from_file ? state_file_asserted(state_file)
                       : detail::gpio_read_line_state(line) ==
                             detail::GpioLineState::Asserted)
