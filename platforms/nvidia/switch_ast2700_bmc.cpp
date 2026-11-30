@@ -363,6 +363,8 @@ static bool ast2700_usb_lstp_config_busy(const std::string& intf)
 //   out: "u213-gpio"
 //   in:  the same entry, YAML file absent
 //   out: "<missing /usr/share/lstp-config/u213.yaml>"
+//   in:  the same entry, no "name:" with a value in that YAML
+//   out: "<no name in /usr/share/lstp-config/u213.yaml>"
 static std::string ast2700_usb_expected_lstp_name(const nlohmann::json& doc,
                                                   const std::string& chip)
 {
@@ -387,14 +389,14 @@ static std::string ast2700_usb_expected_lstp_name(const nlohmann::json& doc,
                 std::string_view{line}.substr(key, 5) != "name:")
                 continue;
             const auto start = line.find_first_not_of(" \t", key + 5);
-            if (start == std::string::npos)
-                return {};
+            if (start == std::string::npos || line[start] == '#')
+                break;
             const auto end = line.find_first_of(" \t#", start);
             return line.substr(start, end == std::string::npos
                                           ? std::string::npos
                                           : end - start);
         }
-        return {};
+        return std::format("<no name in {}>", yaml);
     }
     return {};
 }
