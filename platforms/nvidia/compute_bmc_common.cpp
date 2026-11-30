@@ -274,10 +274,52 @@ bool bmc_cold_boot(const char* stby_pg_line)
     return gpio_get(stby_pg_line) <= 0;
 }
 
+namespace
+{
+
+// Bind one expander to pca953x. An expander that does not ACK the probe is
+// absent, so it is skipped without retries. One that ACKs but is still
+// settling can refuse the bind write, so the write is retried for up to
+// 2 s before the bind is reported as failed.
+static void bind_expander(unsigned bus, unsigned addr)
+{
+    constexpr size_t kBindAttempts = 20;
+    if (iox_present(bus, addr))
+        return;
+    if (!i2c::probe(bus, static_cast<uint8_t>(addr)))
+        return;
+    const auto id = std::format("{}-{:04x}", bus, addr);
+    std::string write_error;
+    for (size_t attempt = 0; attempt < kBindAttempts; ++attempt)
+    {
+        if (std::ofstream f{"/sys/bus/i2c/drivers/pca953x/bind"}; f)
+        {
+            f << id;
+            f.flush();
+            if (f.fail())
+                write_error = "bind write failed";
+            else
+                write_error.clear();
+        }
+        else
+            write_error = "cannot open pca953x bind";
+        if (iox_present(bus, addr))
+        {
+            std::cerr << std::format("iox_bind: {} bound\n", id);
+            return;
+        }
+        std::this_thread::sleep_for(poll_interval);
+    }
+    std::cerr << std::format("iox_bind: {} FAILED after {} attempts: {}\n", id,
+                             kBindAttempts, write_error);
+}
+
+} // namespace
+
 void bind_expanders(unsigned bus, std::initializer_list<unsigned> addrs)
 {
     for (unsigned addr : addrs)
-        iox_bind(bus, addr);
+        bind_expander(bus, addr);
 }
 
 bool wait_standby_power(std::string_view tag, std::string_view board,
@@ -327,10 +369,15 @@ bool wait_bmc_standby_power(std::string_view tag, PgSource src,
 void wait_iox(std::string_view tag, unsigned addr,
               std::initializer_list<unsigned> buses)
 {
+    // The expanders are bound to pca953x only by bind_expanders() after this
+    // call, so polling /sys/bus/i2c/drivers/pca953x/<bus>-<addr> here can never
+    // succeed and used to cost 30 s per bus. Probe the bus instead: the
+    // expander ACKs as soon as the HPM standby power is up. A miss is logged,
+    // not fatal; the pca953x checks below decide which boards are present.
     for (unsigned bus : buses)
-        if (!iox_wait(bus, addr, 30s))
-            std::cerr << std::format(
-                "{}: Timeout: IOx {}-{:04x} is not present\n", tag, bus, addr);
+        if (!i2c::probe(bus, static_cast<uint8_t>(addr)))
+            std::cerr << std::format("{}: IOx {}-{:04x} not responding yet\n",
+                                     tag, bus, addr);
 }
 
 bool wait_boards_standby_power(std::string_view tag,
