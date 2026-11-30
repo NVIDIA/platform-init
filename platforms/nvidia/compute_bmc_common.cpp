@@ -3,6 +3,13 @@
 
 #include "compute_bmc_common.hpp"
 
+#include <fcntl.h>
+#include <signal.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstring>
+
 namespace nvidia
 {
 
@@ -414,6 +421,48 @@ int init_failed(const Rtc& rtc)
 {
     rtc_detect(rtc);
     return EXIT_FAILURE;
+}
+
+// The descriptor is opened before the handler is installed; the handler uses
+// nothing but write() and _exit(), which are async-signal-safe.
+static volatile sig_atomic_t term_led_fd = -1;
+
+static void lower_led_and_exit(int /*sig*/)
+{
+    const int fd = term_led_fd;
+    if (fd >= 0)
+    {
+        if (write(fd, "0\n", 2) != 2)
+        {
+            _exit(EXIT_FAILURE);
+        }
+    }
+    _exit(EXIT_SUCCESS);
+}
+
+void lower_bmc_ready_on_term(const char* led_path)
+{
+    const int fd = open(led_path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0)
+    {
+        std::cerr << std::format(
+            "cannot open {} ({}): not lowered on SIGTERM\n", led_path,
+            std::strerror(errno));
+        return;
+    }
+    term_led_fd = fd;
+    struct sigaction sa{};
+    sa.sa_handler = lower_led_and_exit;
+    sigemptyset(&sa.sa_mask);
+    for (const int sig : {SIGTERM, SIGINT})
+    {
+        if (sigaction(sig, &sa, nullptr) != 0)
+        {
+            std::cerr << std::format("cannot handle signal {} ({}): {} not "
+                                     "lowered on it\n",
+                                     sig, std::strerror(errno), led_path);
+        }
+    }
 }
 
 int bmc_ready(std::string_view tag, const Rtc& rtc)
