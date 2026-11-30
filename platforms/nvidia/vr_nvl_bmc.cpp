@@ -208,6 +208,8 @@ static constexpr const char* gpu_usb_port_disable =
 static constexpr std::string_view gpu_usb_hub_id = "0424:2422";
 // How long hub port 3 stays disabled before it is enabled again.
 static constexpr std::chrono::seconds gpu_usb_port_off_time{3};
+// How many times enabling hub port 3 again is tried, 1 s apart.
+static constexpr int gpu_usb_port_enable_attempts = 3;
 
 // Re-enumerate hub port 3 once when it does not hold the GPU hub.
 static void reenumerate_gpu_usb_if_needed(std::string_view tag)
@@ -224,18 +226,33 @@ static void reenumerate_gpu_usb_if_needed(std::string_view tag)
     std::cerr << std::format("{}: vHMC: USB 1-1.3 is {}, not the GPU hub {}; "
                              "re-enumerating hub port 3\n",
                              tag, id, gpu_usb_hub_id);
-    for (const char* value : {"1", "0"})
+    if (const int err = detail::sysfs_write(gpu_usb_port_disable, "1"))
     {
-        if (const int err = detail::sysfs_write(gpu_usb_port_disable, value))
-        {
-            std::cerr << std::format("{}: vHMC: ERROR: writing {} to {}: {}\n",
-                                     tag, value, gpu_usb_port_disable,
-                                     std::system_category().message(err));
-            return;
-        }
-        if (*value == '1')
-            std::this_thread::sleep_for(gpu_usb_port_off_time);
+        std::cerr << std::format("{}: vHMC: ERROR: writing 1 to {}: {}\n", tag,
+                                 gpu_usb_port_disable,
+                                 std::system_category().message(err));
+        return;
     }
+    std::this_thread::sleep_for(gpu_usb_port_off_time);
+
+    // The port is disabled now. A failed re-enable would leave it so until
+    // the next boot, and a GPU hub that comes up later could not enumerate,
+    // so retry it.
+    for (int attempt = 1; attempt <= gpu_usb_port_enable_attempts; ++attempt)
+    {
+        const int err = detail::sysfs_write(gpu_usb_port_disable, "0");
+        if (err == 0)
+            return;
+        std::cerr << std::format(
+            "{}: vHMC: writing 0 to {} (attempt {}/{}): {}\n", tag,
+            gpu_usb_port_disable, attempt, gpu_usb_port_enable_attempts,
+            std::system_category().message(err));
+        if (attempt < gpu_usb_port_enable_attempts)
+            std::this_thread::sleep_for(std::chrono::seconds{1});
+    }
+    std::cerr << std::format("{}: vHMC: ERROR: hub port 3 is left disabled; "
+                             "the GPU-side USB is unavailable until reboot\n",
+                             tag);
 }
 
 static int init_vr_nvl_bmc_common(std::string_view tag, HmcMux mux)
