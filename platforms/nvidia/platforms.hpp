@@ -18,6 +18,7 @@ int init_vr_c2_bmc();
 int init_vr_nvl_bmc();
 int init_vr_nvl_bmc_ast2700();
 int init_vr_nvl_bmc_pg556();
+int init_vr_nvl_bmc_vhmc();
 int init_vr_nvl_hmc();
 int init_vr_nvl_hmc_ast2700();
 int init_vr_e5010_bmc();

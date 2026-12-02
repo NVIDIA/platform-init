@@ -39,6 +39,7 @@ constexpr auto init_functions =
          {"nvidia-vr-nvl-bmc-pg556-strata-lf", nvidia::init_vr_nvl_bmc_ast2700},
          {"nvidia-vr-vhmc-pg556", nvidia::init_vr_vhmc_pg556},
          {"nvidia-vr-vhmc-pg556-strata-lf", nvidia::init_vr_vhmc_quark},
+         {"nvidia-vr-nvl-bmc-vhmc", nvidia::init_vr_nvl_bmc_vhmc},
          {"nvidia-vr-nvl-hmc", nvidia::init_vr_nvl_hmc},
          {"nvidia-vr-nvl-hmc-ast2700", nvidia::init_vr_nvl_hmc_ast2700},
          {"nvidia-vr-e5010-bmc", nvidia::init_vr_e5010_bmc},

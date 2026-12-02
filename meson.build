@@ -77,6 +77,7 @@ subdir('emmc-manager')
 # for nvidia-emmc-partition. The layout parser and its tests build always.
 emmc_partition_platforms = [
     'nvidia-vr-nvl-bmc',
+    'nvidia-vr-nvl-bmc-vhmc',
     'nvidia-vr-nvl-hmc',
     'nvidia-vr-c2-bmc',
     'nvidia-vr-quark-bmc',
