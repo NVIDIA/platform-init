@@ -92,19 +92,19 @@ struct AdapterMcu
     const char* recovery_l;
 };
 
-// The MCUs of the E/W network adapter groups, one per group of two CX9
-// adapters (IO board n of the device tree), on the two system IO expanders
-// of I2C14 (U73 and U1676: 0x20 holds groups 0 and 2, 0x21 groups 1 and 3).
-static constexpr std::array<AdapterMcu, 4> adapter_mcus{{
+// The MCUs of the network adapters, on the two system IO expanders of I2C14
+// (U73 at 0x20, U1676 at 0x21). The first four are those of the E/W adapter
+// groups, one per group of two CX9 adapters (IO board n of the device tree):
+// 0x20 holds groups 0 and 2, 0x21 groups 1 and 3. The fifth is the MCU of the
+// N/S adapter (USB 1-1.4, I2C bus 77), on lines 0 and 1 of 0x21, which the
+// device tree names as the fifth pair.
+static constexpr std::array<AdapterMcu, 5> adapter_mcus{{
     {"IOB0_MCU_RST_L-O", "IOB0_MCU_RECOVERY_L-O"},
     {"IOB1_MCU_RST_L-O", "IOB1_MCU_RECOVERY_L-O"},
     {"IOB2_MCU_RST_L-O", "IOB2_MCU_RECOVERY_L-O"},
     {"IOB3_MCU_RST_L-O", "IOB3_MCU_RECOVERY_L-O"},
+    {"IOB4_MCU_RST_L-O", "IOB4_MCU_RECOVERY_L-O"},
 }};
-
-// TODO(pg556): the MCU of the N/S network adapter (USB 1-1.4, I2C bus 77)
-// has no reset or recovery line in the device tree yet. Add its pair to
-// adapter_mcus once the net names are published.
 
 // The state the CP2112 held across a BMC reset is gone: take every adapter
 // MCU out of recovery and reset, in the idle state the Strata CP2112 left
