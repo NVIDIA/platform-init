@@ -57,7 +57,9 @@ static constexpr std::string_view ast2700_cartridge_config =
 
 struct GpioPinConfig
 {
-    std::string bmc_stby_ready;
+    // Absolute sysfs GPIO number. Its value path is resolved only after
+    // sysfs_gpio_apply(), which learns where a named line was exported.
+    std::optional<int> bmc_stby_ready;
     std::vector<SysfsGpioPin> pins;
 };
 
@@ -112,8 +114,7 @@ static std::optional<GpioPinConfig> load_gpio_pin_config(
             if (!chip.empty() && offset >= 0)
             {
                 if (const auto base = base_for(chip); base)
-                    config.bmc_stby_ready =
-                        sysfs_gpio_value_path(*base + offset);
+                    config.bmc_stby_ready = *base + offset;
             }
         }
 
@@ -895,9 +896,10 @@ int init_switch_ast2700_bmc()
                                                        "switch-ast2700-bmc");
 
     // A timeout here is not fatal.
-    if (!gpio_config.bmc_stby_ready.empty())
+    if (gpio_config.bmc_stby_ready)
     {
-        wait_sysfs_value(gpio_config.bmc_stby_ready, "1", 10, 1000ms);
+        wait_sysfs_value(sysfs_gpio_value_path(*gpio_config.bmc_stby_ready),
+                         "1", 10, 1000ms);
     }
 
     write_cpu_type("switch-ast2700-bmc");
