@@ -5,6 +5,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cctype>
 #include <map>
 #include <set>
@@ -225,13 +226,26 @@ static std::set<std::string> sysfs_gpio_entries()
     return names;
 }
 
+// A gpiochip<base> entry, as opposed to a line that a chip names, say,
+// "gpiochip_reset".
+static bool sysfs_gpio_is_chip_entry(std::string_view name)
+{
+    constexpr std::string_view prefix = "gpiochip";
+    if (!name.starts_with(prefix) || name.size() == prefix.size())
+        return false;
+    name.remove_prefix(prefix.size());
+    return std::ranges::all_of(name, [](unsigned char c) {
+        return std::isdigit(c) != 0;
+    });
+}
+
 // The line directory that export added to /sys/class/gpio.
 static std::optional<std::string> sysfs_gpio_new_dir(
     const std::set<std::string>& before)
 {
     for (const auto& name : sysfs_gpio_entries())
     {
-        if (!before.contains(name) && !name.starts_with("gpiochip"))
+        if (!before.contains(name) && !sysfs_gpio_is_chip_entry(name))
             return std::format("/sys/class/gpio/{}", name);
     }
     return std::nullopt;
@@ -259,8 +273,15 @@ static std::optional<std::string> sysfs_gpio_reexported_dir(int number)
     if (detail::sysfs_write("/sys/class/gpio/unexport", n) != 0)
         return std::nullopt;
     const auto before = sysfs_gpio_entries();
-    if (detail::sysfs_write("/sys/class/gpio/export", n) != 0)
+    if (const int err = detail::sysfs_write("/sys/class/gpio/export", n);
+        err != 0)
+    {
+        // The unexport went through, so the line is now left unexported.
+        std::cerr << std::format("sysfs_gpio_apply: gpio{} unexported but "
+                                 "re-export failed: {}\n",
+                                 number, std::strerror(err));
         return std::nullopt;
+    }
     return sysfs_gpio_new_dir(before);
 }
 
