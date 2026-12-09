@@ -41,8 +41,15 @@ McuConfig parse_mcu_config(std::string_view text)
             return it != mcu.end() && it->is_string() ? it->get<std::string>()
                                                       : std::string{};
         };
+        // The script's json_get_number: a number, compared as sysfs text.
+        std::optional<std::string> present_value;
+        if (const auto it =
+                mcu.is_object() ? mcu.find("present_value") : mcu.end();
+            it != mcu.end() && it->is_number_integer())
+            present_value = std::to_string(it->get<long long>());
         config.mcus.push_back(
-            {field("name"), field("reset_gpio"), field("ready_gpio")});
+            {field("name"), field("reset_gpio"), field("ready_gpio"),
+             field("present_attr"), std::move(present_value)});
     }
     return config;
 }
@@ -130,6 +137,22 @@ static void mcu_wait_ready(const McuLines& mcu,
                              mcu.ready);
 }
 
+// False when the MCU names a presence attribute that reads other than its
+// present_value. Unset or unreadable presence counts as present.
+static bool mcu_present(const McuLines& mcu, std::string_view gpio_dir)
+{
+    if (mcu.present_attr.empty() || !mcu.present_value ||
+        mcu.present_attr.find('/') != std::string::npos)
+        return true;
+    const auto value =
+        detail::sysfs_read((fs::path{gpio_dir} / mcu.present_attr).string());
+    if (!value || *value == *mcu.present_value)
+        return true;
+    std::cerr << std::format("MCU {}: board not present ({}={}); skipping\n",
+                             mcu.name, mcu.present_attr, *value);
+    return false;
+}
+
 void hw_mgmt_mcu_reset(std::string_view config, std::string_view gpio_dir)
 {
     std::error_code ec;
@@ -137,8 +160,11 @@ void hw_mgmt_mcu_reset(std::string_view config, std::string_view gpio_dir)
         return;
     std::cerr << std::format("MCU: bring-up via {}\n", config);
     std::ifstream f{std::string{config}};
-    const auto cfg = detail::parse_mcu_config(
+    auto cfg = detail::parse_mcu_config(
         std::string{std::istreambuf_iterator<char>{f}, {}});
+    std::erase_if(cfg.mcus, [gpio_dir](const McuLines& mcu) {
+        return !mcu_present(mcu, gpio_dir);
+    });
 
     // Two passes, as the script: every reset first, then every ready wait.
     for (const auto& mcu : cfg.mcus)
