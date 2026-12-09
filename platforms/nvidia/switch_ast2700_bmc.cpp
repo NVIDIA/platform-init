@@ -360,7 +360,8 @@ static bool ast2700_usb_lstp_config_busy(const std::string& intf)
 // Empty when the chip has no such entry.
 //   in:  {"chip": "usb:12063000.usb-1.5:1.0",
 //         "lstp_yaml": "/usr/share/lstp-config/u213.yaml"}
-//        with "name: u213-gpio  # comment" in that YAML
+//        with "name: u213-gpio  # comment" (or "name: 'u213-gpio'") in
+//        that YAML
 //   out: "u213-gpio"
 //   in:  the same entry, YAML file absent
 //   out: "<missing /usr/share/lstp-config/u213.yaml>"
@@ -392,6 +393,14 @@ static std::string ast2700_usb_expected_lstp_name(const nlohmann::json& doc,
             const auto start = line.find_first_not_of(" \t", key + 5);
             if (start == std::string::npos || line[start] == '#')
                 break;
+            // A quoted scalar: the text up to the closing quote.
+            if (line[start] == '"' || line[start] == '\'')
+            {
+                const auto close = line.find(line[start], start + 1);
+                if (close == std::string::npos || close == start + 1)
+                    break;
+                return line.substr(start + 1, close - start - 1);
+            }
             const auto end = line.find_first_of(" \t#", start);
             return line.substr(start, end == std::string::npos
                                           ? std::string::npos
