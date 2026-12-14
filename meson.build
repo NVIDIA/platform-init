@@ -86,3 +86,10 @@ emmc_partition_platforms = [
     'nvidia-switch-spc6-ast2600-bmc',
 ]
 subdir('emmc-partition')
+
+# Switch platforms whose init copies cable cartridge data into the CPLD.
+switch_cartridge_platforms = [
+    'nvidia-switch-ast2700-bmc',
+    'nvidia-switch-rosalind-bmc',
+]
+subdir('switch-cartridge-sync')
