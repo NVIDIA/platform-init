@@ -3,7 +3,9 @@
 
 #include "emmc-format.h"
 
+#include "emmc-config.h"
 #include "emmc-ioctl.h"
+#include "emmc-util.h"
 
 #include <sys/mount.h>
 
@@ -14,6 +16,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <string_view>
 
 extern "C"
 {
@@ -66,6 +69,25 @@ void setupParams(struct ext2_super_block& param, uint64_t size_bytes,
         EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER | EXT2_FEATURE_RO_COMPAT_LARGE_FILE;
     param.s_blocks_count = static_cast<__u32>(size_bytes / block_bytes);
     param.s_first_data_block = 0;
+}
+
+// CPU-IST.img (~1.7 GB) nearly fills /var/emmc/ist. libext2fs defaults to
+// one inode per 4 KiB block, which spends ~128 MiB of a 2 GiB partition on
+// inode tables. Use one inode per 64 KiB (32768 inodes) for that partition.
+constexpr uint64_t kIstBlocksPerInode = 16;
+
+// Inode count for dev, or 0 to keep the libext2fs default.
+__u32 inodeCountFor(std::string_view dev, uint64_t blocks)
+{
+    for (const auto& p : emmc::layout::kPartitions)
+    {
+        if (p.mount != nullptr && kIstMount == p.mount &&
+            dev == emmc::util::partDevice(emmc::kEmmcDevice, p.num))
+        {
+            return static_cast<__u32>(blocks / kIstBlocksPerInode);
+        }
+    }
+    return 0;
 }
 
 // Write a zeroed inode struct into each reserved slot (1..s_first_ino-1)
@@ -160,6 +182,7 @@ bool runFormat(std::string_view dev)
 
     struct ext2_super_block param{};
     setupParams(param, geo->size_bytes, block_bytes);
+    param.s_inodes_count = inodeCountFor(dev_z, param.s_blocks_count);
 
     ext2_filsys fs = nullptr;
     errcode_t rc =

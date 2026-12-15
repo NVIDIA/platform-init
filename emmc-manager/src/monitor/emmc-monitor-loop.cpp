@@ -96,6 +96,13 @@ bool capacityOver99(std::string_view mp)
     return (used * 100ULL) >= (st.f_blocks * 99ULL);
 }
 
+// CPU-IST.img is supposed to fill /var/emmc/ist. Crossing 99% would
+// reformat that partition and delete the image.
+bool capacityChecked(std::string_view mp)
+{
+    return mp != kIstMount;
+}
+
 // Write-then-read probe with cleanup. False on any I/O error.
 bool rwHealthCheck(std::string_view mp)
 {
@@ -156,7 +163,8 @@ bool tickStrike(std::string_view mp, std::string_view kind, bool failing,
 bool checkOneMountPoint(std::string_view mount_point)
 {
     bool unmounted = !format::isMounted(mount_point);
-    bool capacity_full = !unmounted && capacityOver99(mount_point);
+    bool capacity_full = !unmounted && capacityChecked(mount_point) &&
+                         capacityOver99(mount_point);
     bool rw_fail = !unmounted && !capacity_full && !rwHealthCheck(mount_point);
 
     bool ok1 = tickStrike(mount_point, "unmounted", unmounted,
