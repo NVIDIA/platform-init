@@ -4,6 +4,7 @@
 #include "switch_cartridge.hpp"
 
 #include "i2c.hpp"
+#include "switch_common.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -12,6 +13,7 @@
 #include <cctype>
 #include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <optional>
@@ -258,25 +260,42 @@ static bool update_cartridge_data(const CartridgeConfig& c)
     return true;
 }
 
+static std::optional<CartridgeConfig> load_i2c_cartridge_config(
+    const std::string& path)
+{
+    auto c = load_cartridge_config(path);
+    if (c && c->access != "I2C" && !c->access.empty())
+    {
+        std::cerr << std::format("Cartridge data copy: PhysicalAccess={} not "
+                                 "supported, skipping\n",
+                                 c->access);
+        return std::nullopt;
+    }
+    return c;
+}
+
+static void mark_cartridge_synced()
+{
+    if (!std::ofstream{std::string{cartridge_synced_marker}})
+        std::cerr << std::format("Cartridge: cannot create {}\n",
+                                 cartridge_synced_marker);
+}
+
 void copy_cartridge_data(const std::string& path)
 {
     using namespace std::chrono_literals;
     constexpr int retries = 5;
 
-    const auto c = load_cartridge_config(path);
+    const auto c = load_i2c_cartridge_config(path);
     if (!c)
         return;
-    if (c->access != "I2C" && !c->access.empty())
-    {
-        std::cerr << std::format("Cartridge data copy: PhysicalAccess={} not "
-                                 "supported, skipping\n",
-                                 c->access);
-        return;
-    }
     for (int attempt = 1; attempt <= retries; ++attempt)
     {
         if (update_cartridge_data(*c))
+        {
+            mark_cartridge_synced();
             return;
+        }
         std::cerr << std::format("Cartridge CPLD copy failed, attempt {}/{}\n",
                                  attempt, retries);
         if (attempt < retries)
@@ -285,6 +304,33 @@ void copy_cartridge_data(const std::string& path)
     std::cerr << std::format("[ERROR] Cartridge CPLD copy failed after {} "
                              "attempts\n",
                              retries);
+}
+
+int cartridge_sync(const std::string& path)
+{
+    const auto c = load_i2c_cartridge_config(path);
+    if (!c)
+        return EXIT_SUCCESS;
+
+    const std::string sys{hw_mgmt_system_path};
+    const auto pwr_down = hw_mgmt_read_u32(sys + "/pwr_down");
+    const auto pwr_button_halt = hw_mgmt_read_u32(sys + "/pwr_button_halt");
+    if (!pwr_down.value_or(0) && !pwr_button_halt.value_or(0))
+    {
+        if (!pwr_down || !pwr_button_halt)
+            return EXIT_FAILURE;
+        std::cerr << "Cartridge CPLD sync skipped: host CPU is on\n";
+        return EXIT_SUCCESS;
+    }
+
+    if (!hw_mgmt_write(sys + "/bmc_to_cpu_ctrl", "1") ||
+        !update_cartridge_data(*c))
+    {
+        std::cerr << "Cartridge CPLD sync failed\n";
+        return EXIT_FAILURE;
+    }
+    mark_cartridge_synced();
+    return EXIT_SUCCESS;
 }
 
 } // namespace nvidia

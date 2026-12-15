@@ -1,0 +1,21 @@
+[Unit]
+Description=Cable cartridge CPLD resync
+After=platform_init.service
+# Boards without a cartridge ship no config (or a dangling symlink).
+ConditionPathExists=/etc/hw-mgmt-bmc-copy-cartridge-data.json
+# Created once a copy lands, by platform init or by this unit.
+ConditionPathExists=!/run/cartridge-cpld-synced
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+# Not enabled. The switch layer pulls it in at boot ahead of host power-on
+# and starts it again on host power-down.
+Type=oneshot
+ExecStart=/usr/libexec/switch-cartridge-sync
+Restart=on-failure
+RestartSec=2
+# Stay activating between retries, so units ordered after this one wait for
+# the copy (or the start limit) instead of the first failed attempt.
+RestartMode=direct
+SyslogIdentifier=cartridge-sync
