@@ -72,10 +72,13 @@ struct SysfsGpioPin
     std::string symlink;                     // name under system_path, or ""
 };
 
+// gpio<N>/value, or <line name>/value for a line of a gpiochip that names its
+// lines, once sysfs_gpio_apply() has exported it.
 std::string sysfs_gpio_value_path(int number);
 
-// An already-exported line (EBUSY) is skipped, so a re-run is safe. An output
-// with value 0 or 1 is programmed as "low" or "high".
+// An already-exported line (EBUSY) is skipped, so a re-run is safe; a named
+// one is then found through its hw-management link, or re-exported when it
+// has none yet. An output with value 0 or 1 is programmed as "low" or "high".
 void sysfs_gpio_apply(std::span<const SysfsGpioPin> pins);
 
 // Pins without a value attribute are skipped; existing links are replaced.
