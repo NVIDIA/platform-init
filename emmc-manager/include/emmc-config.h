@@ -8,6 +8,7 @@
 
 #include <format>
 #include <string>
+#include <string_view>
 
 namespace emmc
 {
@@ -28,6 +29,9 @@ inline std::string rwfsDevicePath()
 }
 
 inline constexpr const char* kRwfsMount = "/run/initramfs/rw";
+// Mount that holds CPU-IST.img. The monitor skips the 99% capacity
+// strike here, and format uses a coarser inode ratio.
+inline constexpr std::string_view kIstMount = "/var/emmc/ist";
 inline constexpr const char* kRwfsBackupImage = "/run/rwfs-backup.img";
 inline constexpr const char* kEudaPowerCycleRequired =
     "/run/emmc-euda-power-cycle-required";
